@@ -9,14 +9,23 @@ PCA9685 pwm(0x40);
 const int SERVO_MIN = 102;
 const int SERVO_MAX = 512;
 const int SERVO_COUNT = 5;
+const int FIFTH_SERVO = SERVO_COUNT - 1;
 
 // ボタン
 const int BUTTON_A = 2;
 const int BUTTON_B = 3;
 
-// 移動速度
-const int ANGLE_STEP = 1;
-const unsigned long MOVE_INTERVAL = 10;
+// 角度を指令してからPWMを停止するまでの時間
+const unsigned long SERVO_SETTLE_MS = 500;
+// サーボ0〜3を動かす段階に入ってから、各サーボが動き始めるまでの時間（ms）
+const unsigned long OUTBOUND_START_DELAY_MS[FIFTH_SERVO] = {0, 400, 800, 1050};
+const unsigned long RETURN_START_DELAY_MS[FIFTH_SERVO] = {0, 400, 800, 1050};
+// 5台目の開始待ち。行きは4台の動作後、帰りは復帰処理の開始時点が基準
+const unsigned long FIFTH_SERVO_OUTBOUND_DELAY_MS = 0;
+const unsigned long FIFTH_SERVO_RETURN_DELAY_MS = 0;
+// 5台目だけ10msごとに最大3°ずつ動かす
+const unsigned long FIFTH_SERVO_STEP_INTERVAL = 10;
+const int FIFTH_SERVO_ANGLE_STEP = 3;
 
 // 角度B到達後、角度Aに戻るまでの時間
 const unsigned long RETURN_DELAY = 6000;
@@ -37,7 +46,8 @@ ServoConfig config[SERVO_COUNT] = {
 
 int currentAngle[SERVO_COUNT];
 int targetAngle[SERVO_COUNT];
-unsigned long lastStep[SERVO_COUNT] = {0};
+unsigned long commandedAt[SERVO_COUNT] = {0};
+bool servoMoving[SERVO_COUNT] = {false};
 
 // ボタンのチャタリング対策
 const unsigned long DEBOUNCE_MS = 30;
@@ -52,11 +62,14 @@ unsigned long lastChange[2] = {0, 0};
 enum MotionState {
     IDLE,
     MOVING_TO_B,
+    STARTING_FIFTH,
     WAITING,
+    RETURNING_FIFTH,
     RETURNING
 };
 
 MotionState motionState = IDLE;
+unsigned long staggeredMoveStartedAt = 0;
 
 unsigned long reachedBAt = 0;
 int pendingServo4Angle = 90;
@@ -84,7 +97,7 @@ bool firstFourReachedTarget() {
 }
 
 // ボタン操作
-void activateButton(int buttonIndex) {
+void activateButton(int buttonIndex, unsigned long now) {
     // 初期位置に戻るまでボタン操作を無視
     if (motionState != IDLE) {
         return;
@@ -98,6 +111,7 @@ void activateButton(int buttonIndex) {
     // サーボ4の移動先を予約
     pendingServo4Angle = (buttonIndex == 0) ? 0 : 180;
 
+    staggeredMoveStartedAt = now;
     motionState = MOVING_TO_B;
 }
 
@@ -122,7 +136,6 @@ void setup() {
         targetAngle[ch] = initialAngle;
 
         servoWrite(ch, initialAngle);
-        lastStep[ch] = millis();
     }
 
     delay(1000);
@@ -150,88 +163,92 @@ void loop() {
             stableState[i] = reading;
 
             if (stableState[i] == LOW) {
-                activateButton(i);
+                activateButton(i, now);
             }
         }
 
         lastReading[i] = reading;
     }
 
-    // 全サーボを少しずつ動かす
-    for (int ch = 0; ch < SERVO_COUNT; ch++) {
-        if (now - lastStep[ch] >= MOVE_INTERVAL) {
+    // 目標角度を一度だけ指令し、移動時間を確保してからPWMを停止する
+    for (int ch = 0; ch < FIFTH_SERVO; ch++) {
+        const unsigned long startDelay = motionState == RETURNING
+            ? RETURN_START_DELAY_MS[ch] : OUTBOUND_START_DELAY_MS[ch];
+        if ((motionState == MOVING_TO_B || motionState == RETURNING) &&
+            now - staggeredMoveStartedAt < startDelay) {
+            continue;
+        }
 
-            if (currentAngle[ch] != targetAngle[ch]) {
+        if (!servoMoving[ch] && currentAngle[ch] != targetAngle[ch]) {
+            servoWrite(ch, targetAngle[ch]);
+            commandedAt[ch] = now;
+            servoMoving[ch] = true;
+        }
 
-                if (currentAngle[ch] < targetAngle[ch]) {
-                    currentAngle[ch] += ANGLE_STEP;
-
-                    if (currentAngle[ch] > targetAngle[ch]) {
-                        currentAngle[ch] = targetAngle[ch];
-                    }
-                }
-                else {
-                    currentAngle[ch] -= ANGLE_STEP;
-
-                    if (currentAngle[ch] < targetAngle[ch]) {
-                        currentAngle[ch] = targetAngle[ch];
-                    }
-                }
-
-                servoWrite(ch, currentAngle[ch]);
-
-                // 目標角度に到達したらPWMを停止
-                if (currentAngle[ch] == targetAngle[ch]) {
-                    delay(10); // 少し待ってから停止
-                    servoStop(ch);
-                }
-            }
-
-            lastStep[ch] = now;
+        if (servoMoving[ch] && now - commandedAt[ch] >= SERVO_SETTLE_MS) {
+            servoStop(ch);
+            currentAngle[ch] = targetAngle[ch];
+            servoMoving[ch] = false;
         }
     }
 
+    // 5台目は目標角度まで刻み、最後の指令から移動時間を確保する
+    int remainingAngle = targetAngle[FIFTH_SERVO] - currentAngle[FIFTH_SERVO];
+    if (remainingAngle != 0 &&
+        now - commandedAt[FIFTH_SERVO] >= FIFTH_SERVO_STEP_INTERVAL) {
+        currentAngle[FIFTH_SERVO] += constrain(remainingAngle,
+            -FIFTH_SERVO_ANGLE_STEP, FIFTH_SERVO_ANGLE_STEP);
+        servoWrite(FIFTH_SERVO, currentAngle[FIFTH_SERVO]);
+        commandedAt[FIFTH_SERVO] = now;
+        servoMoving[FIFTH_SERVO] = true;
+    }
+    else if (remainingAngle == 0 && servoMoving[FIFTH_SERVO] &&
+             now - commandedAt[FIFTH_SERVO] >= SERVO_SETTLE_MS) {
+        servoStop(FIFTH_SERVO);
+        servoMoving[FIFTH_SERVO] = false;
+    }
 
     // 4個のサーボが角度Bに到達
     if (motionState == MOVING_TO_B &&
         firstFourReachedTarget()) {
+        staggeredMoveStartedAt = now;
+        motionState = STARTING_FIFTH;
+    }
 
-        // ここで初めて5つ目のサーボを動かす
-        targetAngle[4] = pendingServo4Angle;
+    if (motionState == STARTING_FIFTH &&
+        now - staggeredMoveStartedAt >= FIFTH_SERVO_OUTBOUND_DELAY_MS) {
+        targetAngle[FIFTH_SERVO] = pendingServo4Angle;
 
         reachedBAt = now;
         motionState = WAITING;
     }
 
-    // 一定時間後にサーボ0〜3を戻す
+    // 一定時間後に5台目を先に中央へ戻す
     if (motionState == WAITING &&
+        currentAngle[FIFTH_SERVO] == targetAngle[FIFTH_SERVO] &&
+        !servoMoving[FIFTH_SERVO] &&
         now - reachedBAt >= RETURN_DELAY) {
+        staggeredMoveStartedAt = now;
+        motionState = RETURNING_FIFTH;
+    }
 
+    if (motionState == RETURNING_FIFTH &&
+        now - staggeredMoveStartedAt >= FIFTH_SERVO_RETURN_DELAY_MS) {
+        targetAngle[FIFTH_SERVO] = 90;
+    }
+
+    // 5台目が戻ってからサーボ0〜3の復帰を始める
+    if (motionState == RETURNING_FIFTH &&
+        currentAngle[FIFTH_SERVO] == 90 && !servoMoving[FIFTH_SERVO]) {
         for (int ch = 0; ch < 4; ch++) {
             targetAngle[ch] = config[ch].angleA;
         }
-        targetAngle[4] = 90; // サーボ4は中央に戻す
-
+        staggeredMoveStartedAt = now;
         motionState = RETURNING;
     }
 
-    // 5個すべてが初期位置に戻ったら操作可能
-    if (motionState == RETURNING) {
-        bool allReturned = true;
-
-        for (int ch = 0; ch < 4; ch++) {
-            if (currentAngle[ch] != config[ch].angleA) {
-                allReturned = false;
-                break;
-            }
-        }
-
-        if (currentAngle[4] != 90) {
-            allReturned = false;
-        }
-
-        if (allReturned) {
-            motionState = IDLE;
-        }
+    // 全台の復帰が終わったらボタン操作を受け付ける
+    if (motionState == RETURNING && firstFourReachedTarget()) {
+        motionState = IDLE;
     }
 }
